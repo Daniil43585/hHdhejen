@@ -1,0 +1,90 @@
+name: Build MailGen APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find the Gradle project (unzips an uploaded ZIP if needed)
+        run: |
+          find_dir() { find . -name settings.gradle -not -path "*/.git/*" -not -path "*/build/*" | head -n 1 | xargs -r dirname; }
+          DIR=$(find_dir)
+          if [ -z "$DIR" ]; then
+            ZIP=$(find . -maxdepth 3 -iname "*.zip" -not -path "./.git/*" | head -n 1)
+            if [ -n "$ZIP" ]; then
+              echo "Unzipping $ZIP"
+              mkdir -p _project
+              unzip -q -o "$ZIP" -d _project
+              DIR=$(find_dir)
+            fi
+          fi
+          if [ -z "$DIR" ]; then
+            echo "settings.gradle not found. Repository contents:"
+            find . -maxdepth 3 -not -path "./.git/*" | head -n 60
+            exit 1
+          fi
+          echo "Gradle project: $DIR"
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Show signing SHA-1 (needed for Google OAuth)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: keytool -list -v -keystore app/debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1|SHA-1" || true
+
+      - name: Check OAuth secrets (values are never printed)
+        env:
+          G: ${{ secrets.GOOGLE_CLIENT_ID }}
+          M: ${{ secrets.MS_CLIENT_ID }}
+        run: |
+          if [ -n "$G" ]; then echo "GOOGLE_CLIENT_ID: задан"; else echo "GOOGLE_CLIENT_ID: НЕ задан - вход через Gmail не заработает"; fi
+          if [ -n "$M" ]; then echo "MS_CLIENT_ID: задан"; else echo "MS_CLIENT_ID: не задан в сборке (можно ввести прямо в приложении: API Hub)"; fi
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+        run: gradle assembleDebug --stacktrace --no-daemon
+
+      - name: Check that the APK exists
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          ls -la app/build/outputs/apk/debug/
+          test -f app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MailGen-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
